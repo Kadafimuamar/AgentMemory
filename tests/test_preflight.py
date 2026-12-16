@@ -225,6 +225,87 @@ def test_budget_omits_whole_records():
     assert "solution" not in str(result)
 
 
+@pytest.mark.parametrize("count", [0, 1, 9, 10, 100])
+def test_fit_counts_baseline_bytes_exactly_without_mutating_input(count):
+    import copy
+
+    from agentmemory._mcp.context_budget import BudgetMeasurement, measurement
+    from agentmemory.git_intelligence.preflight.ranking import fit
+
+    data = {
+        "items": [
+            {"kind": "error", "path": f"café_{index}.py", "solution": "日本語 — ç"}
+            for index in range(count)
+        ]
+    }
+    original = copy.deepcopy(data)
+    reference = len(
+        json.dumps(
+            {"items": copy.deepcopy(data["items"]), "omitted": 0},
+            ensure_ascii=False,
+            indent=2,
+        ).encode("utf-8")
+    )
+
+    sample = BudgetMeasurement()
+    token = measurement.set(sample)
+    try:
+        result = fit(data, reference)
+        repeated = fit(data, reference)
+    finally:
+        measurement.reset(token)
+
+    # A budget equal to the exact full-report size keeps every record,
+    # including across the omitted counter's 10 -> 9 digit boundary.
+    assert result["omitted"] == 0 and len(result["items"]) == count
+    assert sample.before_bytes == reference
+    sent = len(json.dumps(result, ensure_ascii=False, indent=2).encode("utf-8"))
+    assert sent == sample.before_bytes
+    assert repeated == result
+    assert data == original
+
+
+def test_fit_normalizes_a_copy_of_linked_decisions():
+    import copy
+
+    from agentmemory._mcp.context_budget import BudgetMeasurement, measurement
+    from agentmemory.git_intelligence.preflight.ranking import fit
+
+    data = {
+        "inventory": {"module": 1},
+        "items": [
+            {
+                "kind": "decision",
+                "manual_commits": ["manual"],
+                "commits": ["linked", "other"],
+                "git_commit": "linked",
+                "files": [],
+                "error_ids": [],
+                "previous": "auth.py",
+                "path": "auth.py",
+            }
+        ],
+    }
+    original = copy.deepcopy(data)
+
+    sample = BudgetMeasurement()
+    token = measurement.set(sample)
+    try:
+        result = fit(data, 1024)
+    finally:
+        measurement.reset(token)
+
+    assert data == original
+    assert result["items"] == [
+        {"kind": "decision", "commits": ["other"], "git_commit": "linked", "path": "auth.py"}
+    ]
+    sent = len(json.dumps(result, ensure_ascii=False, indent=2).encode("utf-8"))
+    assert sample.before_bytes == sent
+    # Editing the returned rows cannot reach back into the caller's data.
+    result["items"][0]["commits"].append("changed")
+    assert data == original
+
+
 def test_cli_preflight_and_onboarding_byte_budget(project, tmp_path, monkeypatch):
     import asyncio
     import sys

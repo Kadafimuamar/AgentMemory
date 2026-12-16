@@ -1,5 +1,6 @@
 """Preserve full citations and count every omitted record."""
 
+import copy
 import json
 
 from ..._mcp.context_budget import measurement
@@ -35,8 +36,17 @@ def size(data):
     return len(json.dumps(data, ensure_ascii=False, indent=2).encode())
 
 
+def _item_bytes(item):
+    """Exact UTF-8 byte length of one item indented by 4 spaces inside `items`."""
+    text = json.dumps(item, ensure_ascii=False, indent=2)
+    return len(text.encode()) + 4 * (text.count("\n") + 1)
+
+
 def fit(data, budget):
-    rows = sorted(data["items"], key=priority)
+    # Budget-specific rows are copies: normalization below must never edit the
+    # caller's items or their nested collections, and repeated calls on the
+    # same input must stay deterministic.
+    rows = sorted(copy.deepcopy(data["items"]), key=priority)
     if budget is None:
         return dict(data, items=rows, omitted=0)
     if "inventory" in data:
@@ -58,22 +68,33 @@ def fit(data, budget):
                     row.pop(field, None)
         if row.get("previous") == row.get("path"):
             row.pop("previous", None)
-    report = dict(data, items=[], omitted=len(rows))
-    costs = []
-    for item in rows:
-        text = json.dumps(item, ensure_ascii=False, indent=2)
-        costs.append(len(text.encode()) + 4 * (text.count("\n") + 1) + 2)
+    costs = [_item_bytes(item) for item in rows]
     current = measurement.get()
     if current is not None:
-        current.before_bytes = size(report) + sum(costs)
+        # Baseline is the full normalized report before budget omissions,
+        # with omitted=0. Growing the empty `items` array costs 4 extra
+        # bytes for the first record (brackets, newline, closing indent)
+        # and 2 for each later record (comma and newline), on top of each
+        # record's indented serialization. This stays linear: every record
+        # is serialized once, above.
+        before = size(dict(data, items=[], omitted=0))
+        if costs:
+            before += 4 + costs[0] + sum(2 + cost for cost in costs[1:])
+        current.before_bytes = before
+    report = dict(data, items=[], omitted=len(rows))
     if size(report) > budget:
         report["gaps"] = ["Limited coverage. Inspect the local scan."]
         report.pop("scope", None)
         report.pop("inventory", None)
-    remaining = budget - size(report) - 2
+    current_size = size(report)
     for item, cost in zip(rows, costs):
-        if cost <= remaining:
+        # Exact growth of the pretty-printed report if this record is kept,
+        # including the omitted counter shrinking across a digit boundary
+        # (for example 10 -> 9 frees one byte).
+        delta = cost + (4 if not report["items"] else 2)
+        delta += len(str(report["omitted"] - 1)) - len(str(report["omitted"]))
+        if current_size + delta <= budget:
             report["items"].append(item)
             report["omitted"] -= 1
-            remaining -= cost
+            current_size += delta
     return report
