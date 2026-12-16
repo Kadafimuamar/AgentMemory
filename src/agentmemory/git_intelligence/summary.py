@@ -53,15 +53,8 @@ def summary(memory, *, budget, file="", kind="", package=""):
         result.update(package_count=len(packages), workspace_count=len({
             (r["ecosystem"], r["workspace"]) for r in packages if r["manager"] != "standalone"
         }))
-    current = measurement.get()
-    if current is not None:
-        current.before_bytes = size(result) + sum(size(r) for r in rows)
-    if size(result) > budget - 300:
-        result["gaps"] = ["Partial coverage. Inspect git status."]
-    # Reserve the original omission count. Indent each intact record exactly as it
-    # will appear inside the array, avoiding repeated serialization of the prefix.
-    remaining = budget - size(result) - 3
-    for row in sorted(rows, key=priority):
+
+    def stripped(row):
         item = {
             k: v
             for k, v in row.items()
@@ -69,6 +62,27 @@ def summary(memory, *, budget, file="", kind="", package=""):
         }
         if row.get("previous") != row["path"] and row.get("previous"):
             item["previous"] = row["previous"]
+        return item
+
+    current = measurement.get()
+    if current is not None:
+        # Baseline is the full findings report before whole records are
+        # dropped: every stripped record in priority order with omitted=0,
+        # serialized exactly as sent (array indentation and separators
+        # included), not a sum of unindented row sizes.
+        full = dict(
+            result,
+            items=[stripped(row) for row in sorted(rows, key=priority)],
+            omitted=0,
+        )
+        current.before_bytes = size(full)
+    if size(result) > budget - 300:
+        result["gaps"] = ["Partial coverage. Inspect git status."]
+    # Reserve the original omission count. Indent each intact record exactly as it
+    # will appear inside the array, avoiding repeated serialization of the prefix.
+    remaining = budget - size(result) - 3
+    for row in sorted(rows, key=priority):
+        item = stripped(row)
         encoded = json.dumps(item, ensure_ascii=False, indent=2)
         cost = len(encoded.encode()) + 4 * (encoded.count("\n") + 1) + 2
         if cost <= remaining:
