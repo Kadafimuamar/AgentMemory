@@ -1,4 +1,6 @@
 import json
+
+import pytest
 from test_git_discovery import commit, project as project
 from typer.testing import CliRunner
 
@@ -68,3 +70,53 @@ def test_pnpm_quick_scan_and_unsafe_yaml(project):
     commit(root, "Unsafe")
     assert scan(project)["state"] == "partial"
     assert not inventory(report(project))["dependencies"]
+
+
+@pytest.mark.parametrize("count", [0, 1, 9, 10, 100])
+def test_summary_baseline_is_exact_full_report(count, monkeypatch):
+    import copy
+
+    from agentmemory._mcp.context_budget import BudgetMeasurement, measurement
+
+    rows = [
+        {
+            "kind": "import",
+            "path": f"café_{index}.py",
+            "other": "日本語 — ç",
+            "sha256": "x" * 64,
+            "head_sha256": "y" * 64,
+            "id": index,
+            "previous": f"old_{index}.py" if index % 3 == 0 else f"café_{index}.py",
+            "rule": "r",
+            "parents": [],
+            "old": 1,
+            "new": 2,
+        }
+        for index in range(count)
+    ]
+    monkeypatch.setattr(
+        "agentmemory.git_intelligence.summary.report",
+        lambda *args, **kwargs: {
+            "head": "abc",
+            "state": "ready",
+            "message": "m",
+            "commits": 1,
+            "gaps": [],
+            "config": {},
+            "items": copy.deepcopy(rows),
+        },
+    )
+    sample = BudgetMeasurement()
+    token = measurement.set(sample)
+    try:
+        result = summary(object(), budget=10_000_000, kind="import")
+    finally:
+        measurement.reset(token)
+
+    # Nothing is omitted at this budget, so the baseline must equal the
+    # exact serialized report that is sent: stripped records, array
+    # indentation and separators, and omitted=0 across digit boundaries.
+    assert result["omitted"] == 0 and len(result["items"]) == count
+    assert all("sha256" not in item for item in result["items"])
+    sent = len(json.dumps(result, ensure_ascii=False, indent=2).encode("utf-8"))
+    assert sample.before_bytes == sent
