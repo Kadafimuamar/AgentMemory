@@ -120,3 +120,63 @@ def test_summary_baseline_is_exact_full_report(count, monkeypatch):
     assert all("sha256" not in item for item in result["items"])
     sent = len(json.dumps(result, ensure_ascii=False, indent=2).encode("utf-8"))
     assert sample.before_bytes == sent
+
+
+def test_summary_baseline_ignores_budget_and_lineage_truncation(monkeypatch):
+    import copy
+
+    from agentmemory._mcp.context_budget import BudgetMeasurement, measurement
+
+    lineage = [
+        {"path": f"renamed_{index}.py", "previous": f"old_{index}.py", "commit": "a" * 40}
+        for index in range(18)
+    ]
+    rows = [
+        {
+            "kind": "import",
+            "path": f"café_{index}.py",
+            "other": "日本語 — ç",
+            "sha256": "x" * 64,
+            "previous": f"café_{index}.py",
+        }
+        for index in range(3)
+    ]
+
+    def fake_report(*args, **kwargs):
+        return {
+            "head": "abc",
+            "state": "ready",
+            "message": "m",
+            "commits": 1,
+            "gaps": [],
+            "complete": True,
+            "lineage": copy.deepcopy(lineage),
+            "stop": "root",
+            "config": {},
+            "items": copy.deepcopy(rows),
+        }
+
+    monkeypatch.setattr("agentmemory.git_intelligence.summary.report", fake_report)
+    baselines = []
+    results = []
+    for budget in (1024, 8192):
+        sample = BudgetMeasurement()
+        token = measurement.set(sample)
+        try:
+            result = summary(object(), budget=budget, file="renamed_17.py", kind="import")
+        finally:
+            measurement.reset(token)
+        baselines.append(sample.before_bytes)
+        results.append(result)
+
+    # Varying only the budget must not move the baseline: it is measured
+    # from the original complete lineage before truncation, even though
+    # the small-budget response drops hops and flips complete/stop.
+    assert baselines[0] == baselines[1]
+    small, large = results
+    assert small["complete"] is False and small["stop"] == "byte budget"
+    assert len(small["lineage"]) < len(lineage)
+    assert large["complete"] is True and large["lineage"] == lineage
+    assert large["omitted"] == 0
+    sent = len(json.dumps(large, ensure_ascii=False, indent=2).encode("utf-8"))
+    assert baselines[1] == sent
